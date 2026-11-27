@@ -29,6 +29,20 @@ from autonomous_surveillance.config.settings import (
 )
 from autonomous_surveillance.output.alert_generator import format_alert_table
 from autonomous_surveillance.pipeline import SurveillancePipeline, bgr_to_rgb, save_upload_to_temp
+from autonomous_surveillance.training.dataset_prep import (
+    CUSTOM_DETECT_ROOT,
+    count_dataset_samples,
+    ensure_yolo_dataset_layout,
+    suggested_surveillance_classes,
+    validate_dataset,
+    write_data_yaml,
+)
+from autonomous_surveillance.training.trainer import (
+    TrainSettings,
+    list_available_models,
+    list_custom_models,
+    train_yolo,
+)
 
 
 st.set_page_config(
@@ -55,7 +69,18 @@ def inject_layout_css() -> None:
             padding-right: 1.4rem !important;
             max-width: 1400px !important;
         }
-        #MainMenu, footer, header { visibility: hidden; }
+        /* Keep header visible — it owns the sidebar open/close control */
+        #MainMenu { visibility: hidden; }
+        footer { visibility: hidden; }
+        [data-testid="stHeader"] {
+            background: transparent;
+        }
+        /* Ensure collapsed-sidebar chevron stays clickable */
+        [data-testid="stSidebarCollapsedControl"] {
+            visibility: visible !important;
+            display: flex !important;
+            z-index: 1000 !important;
+        }
 
         .app-header {
             display: flex;
@@ -264,7 +289,13 @@ def sidebar_settings() -> tuple[AppSettings, list[str] | None, dict]:
     )
 
     st.sidebar.markdown("### Detection")
-    model_size = st.sidebar.selectbox("Model", ["yolov8n.pt", "yolov8s.pt", "yolov8m.pt"], index=0)
+    model_options = list_available_models()
+    model_size = st.sidebar.selectbox(
+        "Model weights",
+        model_options,
+        index=0,
+        help="Pretrained COCO weights or your fine-tuned models under models/custom/",
+    )
     conf = st.sidebar.slider("Confidence", 0.1, 0.9, 0.40, 0.05)
     iou = st.sidebar.slider("IoU", 0.1, 0.9, 0.45, 0.05)
 
@@ -664,10 +695,115 @@ def run_webcam_mode(
             show_class_and_alerts(stats.get("class_counts", {}), stats.get("alerts", []))
 
 
+def run_train_page() -> None:
+    st.markdown("### Train / fine-tune your own YOLO model")
+    st.caption(
+        "Optional extra module. The console still runs on pretrained COCO weights if you skip this."
+    )
+
+    ensure_yolo_dataset_layout(CUSTOM_DETECT_ROOT)
+    data_yaml = CUSTOM_DETECT_ROOT / "data.yaml"
+    counts = count_dataset_samples(CUSTOM_DETECT_ROOT)
+
+    left, right = st.columns([1.2, 1.0], gap="large")
+    with left:
+        st.markdown("#### Dataset")
+        st.code(str(CUSTOM_DETECT_ROOT))
+        c1, c2 = st.columns(2)
+        c1.metric("Train images", counts.get("train", 0))
+        c2.metric("Val images", counts.get("val", 0))
+
+        if st.button("Create / refresh dataset scaffold", use_container_width=True):
+            names = suggested_surveillance_classes()
+            path = write_data_yaml(root=CUSTOM_DETECT_ROOT, class_names=names)
+            st.success(f"Wrote {path} with classes: {', '.join(names)}")
+
+        custom_names = st.text_input(
+            "Classes for data.yaml (comma-separated)",
+            value=",".join(suggested_surveillance_classes()),
+        )
+        if st.button("Update data.yaml class list", use_container_width=True):
+            names = [n.strip() for n in custom_names.split(",") if n.strip()]
+            path = write_data_yaml(root=CUSTOM_DETECT_ROOT, class_names=names)
+            st.success(f"Updated {path}")
+
+        issues = validate_dataset(data_yaml) if data_yaml.exists() else ["data.yaml missing — create scaffold first"]
+        if issues:
+            st.warning("Dataset not ready:\n- " + "\n- ".join(issues))
+        else:
+            st.success("Dataset looks ready to train.")
+
+        st.markdown(
+            """
+**Label format** (`labels/train/img001.txt`):
+```
+0 0.50 0.50 0.20 0.40
+```
+`class_id x_center y_center width height` (normalised 0–1)
+            """
+        )
+
+    with right:
+        st.markdown("#### Training settings")
+        base_model = st.selectbox("Base model", ["yolov8n.pt", "yolov8s.pt", "yolov8m.pt"], index=0)
+        epochs = st.slider("Epochs", 5, 200, 50, 5)
+        batch = st.select_slider("Batch size", options=[2, 4, 8, 16, 32], value=8)
+        imgsz = st.select_slider("Image size", options=[416, 512, 640, 800], value=640)
+        device = st.selectbox("Device", ["", "cpu", "0"], format_func=lambda x: "auto" if x == "" else x)
+        run_name = st.text_input("Run name", value="custom_surveillance")
+        freeze = st.number_input("Freeze layers (0 = none)", min_value=0, max_value=22, value=0, step=1)
+
+        start = st.button("Start training", type="primary", use_container_width=True)
+        if start:
+            settings = TrainSettings(
+                base_model=base_model,
+                data_yaml=str(data_yaml),
+                epochs=int(epochs),
+                batch=int(batch),
+                imgsz=int(imgsz),
+                device=str(device),
+                run_name=run_name.strip() or "custom_surveillance",
+                freeze=None if int(freeze) == 0 else int(freeze),
+            )
+            with st.spinner("Training in progress — this can take a while..."):
+                result = train_yolo(settings)
+            if result.success:
+                st.success(result.message)
+                st.write(
+                    {
+                        "best_weights": result.best_weights,
+                        "exported_model": result.exported_model,
+                        "run_dir": result.run_dir,
+                        "metrics": result.metrics,
+                    }
+                )
+                st.info("Select the exported weights under **Model weights** in the Analyze sidebar.")
+            else:
+                st.error(result.message)
+
+    st.markdown("#### Available custom models")
+    customs = list_custom_models()
+    if customs:
+        st.dataframe(
+            [{"file": p.name, "path": str(p), "modified": p.stat().st_mtime} for p in customs],
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.caption("No custom weights yet. After training, `.pt` files appear in `models/custom/`.")
+
+
 def main() -> None:
     ensure_result_dirs()
     _init_state()
     inject_layout_css()
+
+    page = st.sidebar.radio("Workspace", ["Analyze", "Train model"], index=0)
+
+    if page == "Train model":
+        render_header("Train model", live=False)
+        run_train_page()
+        return
 
     settings, selected_classes, ui = sidebar_settings()
     render_header(ui["mode"], live=st.session_state.webcam_running)
@@ -688,9 +824,11 @@ def main() -> None:
 - A detected bag is not automatically an unattended bag.
 - Proximity tracking is not ownership recognition.
 - Pixel distance is an approximation; metres need camera calibration.
+- Custom training improves detection for *your* scenes/classes; unattended logic still needs temporal tracking.
             """
         )
 
 
 if __name__ == "__main__":
     main()
+

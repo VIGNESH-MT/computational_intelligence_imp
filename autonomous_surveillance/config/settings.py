@@ -78,8 +78,22 @@ def ensure_result_dirs() -> None:
 
 
 def model_path(model_name: str) -> str:
-    """Prefer local models/ copy; otherwise let Ultralytics download by name."""
-    local = MODELS_DIR / model_name
-    if local.exists():
-        return str(local)
+    """Resolve pretrained, local, or custom fine-tuned weights.
+
+    Accepts:
+    - yolov8n.pt (Ultralytics download / models/)
+    - custom/my_run_best.pt
+    - absolute / relative filesystem paths
+    """
+    name = model_name.replace("\\", "/")
+    candidates = [
+        Path(name),
+        MODELS_DIR / name,
+        MODELS_DIR / "custom" / Path(name).name,
+    ]
+    if name.startswith("custom/"):
+        candidates.insert(0, MODELS_DIR / name)
+    for path in candidates:
+        if path.exists() and path.is_file():
+            return str(path.resolve())
     return model_name

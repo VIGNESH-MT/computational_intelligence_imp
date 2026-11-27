@@ -57,8 +57,25 @@ python -m autonomous_surveillance.main --mode webcam --max-frames 100
 
 See `autonomous_surveillance/` for detection, tracking, unattended analysis, evaluation, and Streamlit UI modules. Place media under `dataset/` as needed.
 
+## Optional: train your own model
+
+Pretrained COCO weights are enough to run the system. Fine-tuning is an **additional** module for your own scenes/classes.
+
+1. Put YOLO-format images/labels in `dataset/custom_detection/`
+2. Train from Streamlit (**Workspace → Train model**) or CLI:
+
+```bash
+python -m autonomous_surveillance.train_cli --init-dataset
+python -m autonomous_surveillance.train_cli --epochs 50 --model yolov8n.pt --name custom_surveillance
+```
+
+3. Select the exported weights (`models/custom/...`) in the Analyze sidebar.
+
+Default starter classes: `person`, `backpack`, `handbag`, `suitcase`.
+
 ## Limitations
 
 - Not all 80 classes will appear (or perform equally) in surveillance footage.
 - Pixel proximity ≠ physical metres without camera calibration.
 - The system cannot determine ownership or intent — only potential unattended-object events.
+- Custom training improves detection; unattended alerts still need tracking + temporal logic.
